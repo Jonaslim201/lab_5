@@ -1,0 +1,18 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 0440a95e903014550878d59e1cbc2eb6, type: 3}
+  m_Name: BuffPersistenceData
+  m_EditorClassIdentifier: 
+  normalBuffState: {fileID: 11400000, guid: 6adcb63301180411d86c7f8d79bb4619, type: 2}
+  activeBuffType: {fileID: 11400000, guid: 8cada6444881245208067a622cb6c281, type: 2}
+  remainingBuffTime: 2.666586
+  hasActiveBuff: 1

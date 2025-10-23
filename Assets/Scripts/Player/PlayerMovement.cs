@@ -1,0 +1,755 @@
+using System;
+using System.Collections;
+using UnityEngine;
+
+
+public class PlayerMovement : MonoBehaviour
+{
+    [Header("Game Architecture")]
+    public RuntimeReferences runtimeReferences;
+
+    [Header("Player Data")]
+    public PlayerData playerData;
+
+    [Header("Input Manager")]
+    [SerializeField] public InputManager inputManager;
+
+    [Header("Game Manager")]
+    public GameManager gameManager;
+
+    [Header("Components")]
+    public AudioManager audioManager;
+
+    [Header("Death Settings")]
+    public float deathImpulse = 75;
+
+    // Private components
+    private Rigidbody2D playerBody;
+
+    // Input variables (now populated by MarioInputManager)
+    private Vector2 _moveInput;
+    private Vector3 originalScale;
+    private Vector3 originalPosition;
+    private float originalRunSpeed;
+    private float originalJumpForce;
+
+    // State variables
+    private bool onGroundState = true;
+    private bool faceRightState = true;
+
+    [System.NonSerialized]
+    public bool alive = true;
+
+    #region STATE PARAMETERS
+    //Variables control the various actions the player can perform at any time.
+    //These are fields which can are public allowing for other scripts to read them
+    //but can only be privately written to.
+    public bool IsFacingRight { get; private set; }
+    public bool IsJumping { get; private set; }
+    public bool IsWallJumping { get; private set; }
+    public bool IsDashing { get; private set; }
+    public bool IsSliding { get; private set; }
+
+    //Timers (also all fields, could be private and a method returning a bool could be used)
+    public float LastOnGroundTime { get; private set; }
+    public float LastOnWallTime { get; private set; }
+    public float LastOnWallRightTime { get; private set; }
+    public float LastOnWallLeftTime { get; private set; }
+
+    //Jump
+    private bool _isJumpCut;
+    private bool _isJumpFalling;
+    private bool _hasPlayedLandingSound = false;
+
+    //Wall Jump
+    private float _wallJumpStartTime;
+    private int _lastWallJumpDir;
+
+    //Dash
+    private int _dashesLeft;
+    private bool _dashRefilling;
+    private Vector2 _lastDashDir;
+    private bool _isDashAttacking;
+    #endregion
+
+    #region INPUT PARAMETERS
+    // Input buffer timers - preserved from original system
+    public float LastPressedJumpTime { get; private set; }
+    public float LastPressedDashTime { get; private set; }
+    #endregion
+
+    #region CHECK PARAMETERS
+    //Set all of these up in the inspector
+    [Header("Checks")]
+    [SerializeField] private Transform _groundCheckPoint;
+    //Size of groundCheck depends on the size of your character generally you want them slightly small than width (for ground) and height (for the wall check)
+    [SerializeField] private Vector2 _groundCheckSize = new Vector2(0.49f, 0.03f);
+    [Space(5)]
+    [SerializeField] private Transform _frontWallCheckPoint;
+    [SerializeField] private Transform _backWallCheckPoint;
+    [SerializeField] private Vector2 _wallCheckSize = new Vector2(0.5f, 1f);
+    #endregion
+
+    #region LAYERS & TAGS
+    [Header("Layers & Tags")]
+    [SerializeField] private LayerMask _groundLayer;
+    #endregion
+
+    void Awake()
+    {
+        playerBody = GetComponent<Rigidbody2D>();
+        Debug.Assert(playerBody != null, "Rigidbody2D component is missing from the player object.");
+
+        // Find MarioInputManager if not assigned
+        if (inputManager == null)
+        {
+            inputManager = FindAnyObjectByType<InputManager>();
+            if (inputManager == null)
+            {
+                Debug.LogError("MarioInputManager not found! Please assign it in the inspector or add MarioInputManager component to a GameObject in the scene.");
+            }
+        }
+        Debug.Log("Original position set to: " + transform.position);
+
+        if (runtimeReferences != null)
+            runtimeReferences.playerMovement = this;
+
+        // Initialize original values early so other controllers (buffs) can safely read them
+        if (playerData != null)
+        {
+            originalRunSpeed = playerData.runMaxSpeed;
+            originalJumpForce = playerData.jumpForce;
+        }
+    }
+
+    void OnEnable()
+    {
+        // Subscribe to MarioInputManager events
+        inputManager.OnMoveInput.AddListener(OnMoveInputReceived);
+        inputManager.OnJumpInput.AddListener(OnJumpInputReceived);
+        inputManager.OnJumpRelease.AddListener(OnJumpReleaseReceived);
+        inputManager.OnJumpHoldInput.AddListener(OnJumpHoldInputReceived);
+        inputManager.OnDashInput.AddListener(OnDashInputReceived);
+    }
+
+    void OnDisable()
+    {
+        // Unsubscribe from MarioInputManager events
+        inputManager.OnMoveInput.RemoveListener(OnMoveInputReceived);
+        inputManager.OnJumpInput.RemoveListener(OnJumpInputReceived);
+        inputManager.OnJumpRelease.RemoveListener(OnJumpReleaseReceived);
+        inputManager.OnJumpHoldInput.RemoveListener(OnJumpHoldInputReceived);
+        inputManager.OnDashInput.RemoveListener(OnDashInputReceived);
+    }
+
+    void Start()
+    {
+        // Set to be 30 FPS
+        Application.targetFrameRate = 30;
+        setGravityScale(playerData.gravityScale);
+        IsFacingRight = true;
+        setGroundState(true);
+        originalPosition = transform.position;
+        originalScale = transform.localScale;
+    }
+
+    void Update()
+    {
+        if (!alive) return;
+
+        // Update timers
+        LastOnGroundTime -= Time.deltaTime;
+        LastOnWallTime -= Time.deltaTime;
+        LastOnWallRightTime -= Time.deltaTime;
+        LastOnWallLeftTime -= Time.deltaTime;
+        LastPressedJumpTime -= Time.deltaTime;
+        LastPressedDashTime -= Time.deltaTime;
+
+        // Process movement input for direction facing
+        if (_moveInput.x != 0)
+        {
+            CheckDirectionToFace(_moveInput.x > 0);
+        }
+
+        // Ground and wall detection (unchanged from original)
+        if (!IsDashing && !IsJumping)
+        {
+            if (Physics2D.OverlapBox(_groundCheckPoint.position, _groundCheckSize, 0, _groundLayer))
+            {
+                if (LastOnGroundTime < -0.1f)
+                {
+                    if (!_hasPlayedLandingSound)
+                    {
+                        PlayLandingSound();
+                        _hasPlayedLandingSound = true;
+                    }
+                    // animation on land
+                    setGroundState(true);
+                }
+                LastOnGroundTime = playerData.coyoteTime;
+            }
+            else
+            {
+                setGroundState(false); // Clear ground state when not touching ground
+            }
+
+            //Right Wall Check
+            if (((Physics2D.OverlapBox(_frontWallCheckPoint.position, _wallCheckSize, 0, _groundLayer) && IsFacingRight)
+                    || (Physics2D.OverlapBox(_backWallCheckPoint.position, _wallCheckSize, 0, _groundLayer) && !IsFacingRight)) && !IsWallJumping)
+                LastOnWallRightTime = playerData.coyoteTime;
+
+            //Left Wall Check
+            if (((Physics2D.OverlapBox(_frontWallCheckPoint.position, _wallCheckSize, 0, _groundLayer) && !IsFacingRight)
+                || (Physics2D.OverlapBox(_backWallCheckPoint.position, _wallCheckSize, 0, _groundLayer) && IsFacingRight)) && !IsWallJumping)
+                LastOnWallLeftTime = playerData.coyoteTime;
+
+            //Two checks needed for both left and right walls since whenever the play turns the wall checkPoints swap sides
+            LastOnWallTime = Mathf.Max(LastOnWallLeftTime, LastOnWallRightTime);
+        }
+
+        // Jump state management (unchanged from original)
+        if (IsJumping && playerBody.linearVelocityY < 0)
+        {
+            IsJumping = false;
+            _isJumpFalling = true;
+        }
+
+        if (IsWallJumping && Time.time - _wallJumpStartTime > playerData.wallJumpTime)
+        {
+            Debug.Log("Wall Jump ended");
+            IsWallJumping = false;
+        }
+
+        if (LastOnGroundTime > 0 && !IsJumping && !IsWallJumping)
+        {
+            _isJumpCut = false;
+            _isJumpFalling = false;
+        }
+
+        // Jump and Wall Jump logic (unchanged from original)
+        if (!IsDashing)
+        {
+            //Jump
+            if (CanJump() && LastPressedJumpTime > 0)
+            {
+                IsJumping = true;
+                IsWallJumping = false;
+                _isJumpCut = false;
+                _isJumpFalling = false;
+                Jump();
+            }
+            //WALL JUMP
+            else if (CanWallJump() && LastPressedJumpTime > 0)
+            {
+                IsWallJumping = true;
+                IsJumping = false;
+                _isJumpCut = false;
+                _isJumpFalling = false;
+
+                _wallJumpStartTime = Time.time;
+                _lastWallJumpDir = (LastOnWallRightTime > 0) ? -1 : 1;
+                Debug.Log("Wall Jump Direction: " + _lastWallJumpDir);
+
+                WallJump(_lastWallJumpDir);
+            }
+        }
+
+        #region DASH CHECKS
+        if (CanDash() && LastPressedDashTime > 0)
+        {
+            //Freeze game for split second. Adds juiciness and a bit of forgiveness over directional input
+            Sleep(playerData.dashSleepTime);
+
+            //If not direction pressed, dash forward
+            if (_moveInput != Vector2.zero)
+                _lastDashDir = _moveInput;
+            else
+                _lastDashDir = IsFacingRight ? Vector2.right : Vector2.left;
+
+            IsDashing = true;
+            IsJumping = false;
+            IsWallJumping = false;
+            _isJumpCut = false;
+
+            StartCoroutine(nameof(StartDash), _lastDashDir);
+        }
+        #endregion
+
+        #region SLIDE CHECKS
+        if (CanSlide() && ((LastOnWallLeftTime > 0 && _moveInput.x < 0) || (LastOnWallRightTime > 0 && _moveInput.x > 0)))
+            IsSliding = true;
+        else
+            IsSliding = false;
+        #endregion
+
+        #region GRAVITY
+        if (!_isDashAttacking)
+        {
+            //Higher gravity if we've released the jump input or are falling
+            if (IsSliding)
+            {
+                setGravityScale(0);
+            }
+            else if (playerBody.linearVelocityY < 0 && _moveInput.y < 0)
+            {
+                //Much higher gravity if holding down (S key)
+                setGravityScale(playerData.gravityScale * playerData.fastFallGravityMultiplier);
+                //Caps maximum fall speed, so when falling over large distances we don't accelerate to insanely high speeds
+                playerBody.linearVelocity = new Vector2(playerBody.linearVelocityX, Mathf.Max(playerBody.linearVelocityY, -playerData.maxFastFallSpeed));
+            }
+            else if (_isJumpCut)
+            {
+                //Higher gravity if jump button released
+                setGravityScale(playerData.gravityScale * playerData.jumpCutGravityMultiplier);
+                playerBody.linearVelocity = new Vector2(playerBody.linearVelocity.x, Mathf.Max(playerBody.linearVelocity.y, -playerData.maxFallSpeed));
+            }
+            else if ((IsJumping || IsWallJumping || _isJumpFalling) && Mathf.Abs(playerBody.linearVelocity.y) < playerData.jumpHangTimeThreshold)
+            {
+                setGravityScale(playerData.gravityScale * playerData.jumpHangGravityMultiplier);
+            }
+            else if (playerBody.linearVelocity.y < 0)
+            {
+                //Higher gravity if falling
+                setGravityScale(playerData.gravityScale * playerData.fallGravityMultiplier);
+                //Caps maximum fall speed, so when falling over large distances we don't accelerate to insanely high speeds
+                playerBody.linearVelocity = new Vector2(playerBody.linearVelocity.x, Mathf.Max(playerBody.linearVelocity.y, -playerData.maxFallSpeed));
+            }
+            else
+            {
+                //Default gravity if standing on a platform or moving upwards
+                setGravityScale(playerData.gravityScale);
+            }
+        }
+        else
+        {
+            //No gravity when dashing (returns to normal once initial dashAttack phase over)
+            setGravityScale(0);
+        }
+        #endregion
+    }
+
+    void FixedUpdate()
+    {
+        if (!alive) return;
+        //Handle Run
+        if (!IsDashing)
+        {
+            if (IsWallJumping)
+                Run(playerData.wallJumpRunLerp);
+            else
+                Run(1);
+        }
+        else if (_isDashAttacking)
+        {
+            Run(playerData.dashEndRunLerp);
+        }
+
+        //Handle Slide
+        if (IsSliding)
+            Slide();
+    }
+
+    #region INPUT EVENT HANDLERS
+    // Add to your PlayerMovement.cs file
+    public void UpdateMovementValues(float speedMultiplier, float jumpForceMultiplier)
+    {
+        playerData.runMaxSpeed = originalRunSpeed * speedMultiplier;
+        playerData.jumpForce = originalJumpForce * jumpForceMultiplier;
+    }
+    // private void HandleGoombaCollision()
+    // {
+    //     OnDeath();
+    // }
+
+    // private void HandleGameRestart()
+    // {
+    //     Debug.Log("PlayerMovement: Handling restart");
+    //     SetRestart();
+    // }
+
+    private void OnMoveInputReceived(Vector2 horizontalInput)
+    {
+        _moveInput = horizontalInput;
+    }
+
+    private void OnJumpInputReceived()
+    {
+        OnJumpInput();
+    }
+
+    private void OnJumpReleaseReceived()
+    {
+        OnJumpUpInput();
+    }
+
+    private void OnJumpHoldInputReceived()
+    {
+        OnJumpInput();
+    }
+
+    private void OnDashInputReceived()
+    {
+        OnDashInput();
+    }
+
+    public void OnJumpInput()
+    {
+        LastPressedJumpTime = playerData.jumpInputBufferTime;
+        Debug.Log("Jump input buffered");
+        PlayJumpSound();
+    }
+
+    public void OnJumpUpInput()
+    {
+        if (CanJumpCut() || CanWallJumpCut())
+        {
+            _isJumpCut = true;
+            Debug.Log("Jump cut applied");
+        }
+    }
+
+    public void OnDashInput()
+    {
+        LastPressedDashTime = playerData.dashInputBufferTime;
+        Debug.Log("Dash input buffered");
+    }
+    #endregion
+
+    public void OnDeath()
+    {
+        audioManager.PlaySound(2);
+        alive = false;
+        inputManager.DisableInput();
+        GetComponent<BoxCollider2D>().enabled = false;
+
+        StartCoroutine(SetGameOver());
+    }
+
+    private IEnumerator SetGameOver()
+    {
+        yield return new WaitForSeconds(1f);
+        audioManager.PlaySound(3);
+        gameManager.GameOver();
+    }
+
+    public void SetRestart()
+    {
+        // reset sprite direction
+        setFaceRightState(true);
+        playerBody.linearVelocity = Vector2.zero;
+        GetComponent<BoxCollider2D>().enabled = true;
+        playerData.runMaxSpeed = originalRunSpeed;
+        playerData.jumpForce = originalJumpForce;
+        alive = true;
+
+        if (inputManager != null)
+        {
+            inputManager.EnableInput();
+        }
+    }
+
+    void OnCollisionEnter2D(Collision2D col)
+    {
+        if (col.gameObject.CompareTag("Ground")) onGroundState = true;
+        if (col.gameObject.CompareTag("Lava"))
+        {
+            // Check invincibility via ScriptableObject
+            if (playerData != null && playerData.isInvincible)
+            {
+                Debug.Log("Player is invincible! Ignoring lava damage.");
+                return;
+            }
+
+            OnDeath();
+        }
+    }
+
+    public void setFaceRightState(bool state)
+    {
+        faceRightState = state;
+    }
+
+    public void setGravityScale(float scale)
+    {
+        playerBody.gravityScale = scale;
+    }
+
+    private void setGroundState(bool state)
+    {
+        // marioAnimator.SetBool("onGround", state);
+    }
+
+    private void Sleep(float duration)
+    {
+        StartCoroutine(nameof(PerformSleep), duration);
+    }
+
+    private IEnumerator PerformSleep(float duration)
+    {
+        Time.timeScale = 0;
+        yield return new WaitForSecondsRealtime(duration);
+        Time.timeScale = 1;
+    }
+
+    void PlayJumpSound()
+    {
+        // marioAudio.PlayOneShot(marioAudio.clip);
+        audioManager.PlaySound(0);
+    }
+
+    void PlayLandingSound()
+    {
+        audioManager.PlaySound(1);
+    }
+
+    void PlayDeathImpulse()
+    {
+        playerBody.AddForce(Vector2.up * deathImpulse, ForceMode2D.Impulse);
+    }
+
+    #region RUN METHODS
+    private void Run(float lerpAmount)
+    {
+        float targetSpeed = _moveInput.x * playerData.runMaxSpeed;
+        targetSpeed = Mathf.Lerp(playerBody.linearVelocity.x, targetSpeed, lerpAmount);
+
+        float accelRate;
+
+        if (LastOnGroundTime > 0)
+        {
+            accelRate = (Mathf.Abs(targetSpeed) > 0.01f) ? playerData.runAccelAmount : playerData.runDeccelAmount;
+        }
+        else
+        {
+            accelRate = (Mathf.Abs(targetSpeed) > 0.01f) ? playerData.runAccelAmount * playerData.accelInAir : playerData.runDeccelAmount * playerData.deccelInAir;
+        }
+
+        if ((IsJumping || IsWallJumping || _isJumpFalling) && Mathf.Abs(playerBody.linearVelocity.y) < playerData.jumpHangTimeThreshold)
+        {
+            accelRate *= playerData.jumpHangAccelerationMultiplier;
+            targetSpeed *= playerData.jumpHangMaxSpeedMultiplier;
+        }
+
+        if (playerData.doConserveMomentum && Mathf.Abs(playerBody.linearVelocity.x) > Mathf.Abs(targetSpeed) && Mathf.Sign(playerBody.linearVelocity.x) == Mathf.Sign(targetSpeed) && Mathf.Abs(targetSpeed) > 0.01f && LastOnGroundTime < 0)
+        {
+            accelRate = 0;
+        }
+
+        float speedDiff = targetSpeed - playerBody.linearVelocity.x;
+        float movement = speedDiff * accelRate;
+
+        playerBody.AddForce(movement * Vector2.right, ForceMode2D.Force);
+        // marioAnimator.SetFloat("xSpeed", Mathf.Abs(playerBody.linearVelocity.x));
+    }
+
+    private void Turn(bool shouldSkid = false)
+    {
+        Vector3 scale = transform.localScale;
+        scale.x *= -1;
+        transform.localScale = scale;
+
+        IsFacingRight = !IsFacingRight;
+
+        Debug.Log("Should skid: " + shouldSkid);
+        if (shouldSkid)
+        {
+            // marioAnimator.SetTrigger("onSkid");
+            Debug.Log("Playing skid animation");
+        }
+    }
+    #endregion
+
+    #region JUMP METHODS
+    private void Jump()
+    {
+        _hasPlayedLandingSound = false;
+        Debug.Log("Jumping");
+        LastPressedJumpTime = 0;
+        LastOnGroundTime = 0;
+
+        float force = playerData.jumpForce;
+        if (playerBody.linearVelocityY < 0)
+        {
+            force -= playerBody.linearVelocityY;
+        }
+
+        playerBody.AddForce(Vector2.up * force, ForceMode2D.Impulse);
+        setGroundState(false);
+    }
+
+    private void WallJump(int dir)
+    {
+        LastPressedJumpTime = 0;
+        LastOnGroundTime = 0;
+        LastOnWallRightTime = 0;
+        LastOnWallLeftTime = 0;
+
+        // Always turn to face away from the wall first
+        if ((dir == -1 && IsFacingRight) || (dir == 1 && !IsFacingRight))
+        {
+            Turn();
+        }
+
+        Vector2 force = new Vector2(playerData.wallJumpForce.x, playerData.wallJumpForce.y);
+        force.x *= dir;
+
+        if (Mathf.Sign(playerBody.linearVelocityX) != Mathf.Sign(force.x))
+        {
+            force.x -= playerBody.linearVelocityX;
+        }
+
+        if (playerBody.linearVelocityY < 0)
+        {
+            force.y -= playerBody.linearVelocityY;
+        }
+
+        playerBody.AddForce(force, ForceMode2D.Impulse);
+    }
+
+    #endregion
+
+    #region DASH METHODS
+    private IEnumerator StartDash(Vector2 dir)
+    {
+        LastOnGroundTime = 0;
+        LastPressedDashTime = 0;
+
+        float startTime = Time.time;
+
+        _dashesLeft--;
+        _isDashAttacking = true;
+
+        setGravityScale(0);
+
+        while (Time.time - startTime <= playerData.dashAttackTime)
+        {
+            playerBody.linearVelocity = dir.normalized * playerData.dashSpeed;
+            yield return null;
+        }
+
+        startTime = Time.time;
+        _isDashAttacking = false;
+
+        setGravityScale(playerData.gravityScale);
+        playerBody.linearVelocity = playerData.dashEndSpeed * dir.normalized;
+
+        while (Time.time - startTime <= playerData.dashEndTime)
+        {
+            yield return null;
+        }
+
+        IsDashing = false;
+    }
+
+    private IEnumerator RefillDash(int amount)
+    {
+        _dashRefilling = true;
+        yield return new WaitForSeconds(playerData.dashRefillTime);
+        _dashRefilling = false;
+        _dashesLeft = Mathf.Min(playerData.dashAmount, _dashesLeft + amount);
+    }
+    #endregion
+
+    #region SLIDE METHODS
+    private void Slide()
+    {
+        if (playerBody.linearVelocityY > 0)
+        {
+            Debug.Log("Sliding upwards, cancelling upward velocity");
+            playerBody.AddForce(-playerBody.linearVelocityY * Vector2.up, ForceMode2D.Impulse);
+        }
+
+        float speedDiff = playerData.slideSpeed - playerBody.linearVelocityY;
+        float movement = speedDiff * playerData.slideAccel;
+
+        movement = Mathf.Clamp(movement, -Mathf.Abs(speedDiff) * (1 / Time.fixedDeltaTime), Mathf.Abs(speedDiff) * (1 / Time.fixedDeltaTime));
+
+        playerBody.AddForce(movement * Vector2.up);
+        Debug.Log("Sliding down wall with added force: " + (movement * Vector2.up));
+    }
+    #endregion
+
+    #region CHECK METHODS
+    public void CheckDirectionToFace(bool isMovingRight)
+    {
+        if (isMovingRight != IsFacingRight)
+        {
+            bool shouldSkid = ShouldPlaySkidAnimation();
+            Turn(shouldSkid);
+        }
+    }
+
+    private bool ShouldPlaySkidAnimation()
+    {
+        // Check if player is moving fast enough in the opposite direction
+
+        // If facing right but moving left with significant speed
+        if (!IsJumping && !IsWallJumping && IsFacingRight && _moveInput.x < -0.1f)
+        {
+            return true;
+        }
+        // If facing left but moving right with significant speed
+        else if (!IsJumping && !IsWallJumping && !IsFacingRight && _moveInput.x > 0.1f)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool CanJump()
+    {
+        return LastOnGroundTime > 0 && !IsJumping;
+    }
+
+    private bool CanWallJump()
+    {
+        bool canWallJump = LastPressedJumpTime > 0 && LastOnWallTime > 0 && LastOnGroundTime <= 0 && (!IsWallJumping ||
+        (LastOnWallRightTime > 0 && _lastWallJumpDir == 1) || (LastOnWallLeftTime > 0 && _lastWallJumpDir == -1));
+
+        return canWallJump;
+    }
+
+    private bool CanJumpCut()
+    {
+        return IsJumping && playerBody.linearVelocity.y > 0;
+    }
+
+    private bool CanWallJumpCut()
+    {
+        return IsWallJumping && playerBody.linearVelocity.y > 0;
+    }
+
+    private bool CanDash()
+    {
+        if (!IsDashing && _dashesLeft < playerData.dashAmount && LastOnGroundTime > 0 && !_dashRefilling)
+        {
+            StartCoroutine(nameof(RefillDash), 1);
+        }
+
+        return _dashesLeft > 0;
+    }
+
+    private bool CanSlide()
+    {
+        if (LastOnWallTime > 0 && !IsJumping && !IsWallJumping && !IsDashing && LastOnGroundTime <= 0)
+        {
+            return true;
+        }
+        else
+        {
+            return false;
+        }
+    }
+    #endregion
+
+    private void OnDrawGizmosSelected()
+    {
+        Gizmos.color = Color.red;
+        Gizmos.DrawWireCube(_groundCheckPoint.position, _groundCheckSize);
+        Gizmos.color = Color.blue;
+        Gizmos.DrawWireCube(_frontWallCheckPoint.position, _wallCheckSize);
+        Gizmos.color = Color.green;
+        Gizmos.DrawWireCube(_backWallCheckPoint.position, _wallCheckSize);
+    }
+}
